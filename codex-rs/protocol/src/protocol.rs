@@ -1897,6 +1897,9 @@ pub struct TokenUsage {
     pub input_tokens: i64,
     #[ts(type = "number")]
     pub cached_input_tokens: i64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cache_write_input_tokens: i64,
     #[ts(type = "number")]
     pub output_tokens: i64,
     #[ts(type = "number")]
@@ -2046,8 +2049,12 @@ impl TokenUsage {
         self.cached_input_tokens.max(0)
     }
 
+    pub fn cache_write_input(&self) -> i64 {
+        self.cache_write_input_tokens.max(0)
+    }
+
     pub fn non_cached_input(&self) -> i64 {
-        (self.input_tokens - self.cached_input()).max(0)
+        (self.input_tokens - self.cached_input() - self.cache_write_input()).max(0)
     }
 
     /// Primary count for display as a single absolute value: non-cached input + output.
@@ -2086,6 +2093,7 @@ impl TokenUsage {
     pub fn add_assign(&mut self, other: &TokenUsage) {
         self.input_tokens += other.input_tokens;
         self.cached_input_tokens += other.cached_input_tokens;
+        self.cache_write_input_tokens += other.cache_write_input_tokens;
         self.output_tokens += other.output_tokens;
         self.reasoning_output_tokens += other.reasoning_output_tokens;
         self.total_tokens += other.total_tokens;
@@ -2109,13 +2117,21 @@ impl fmt::Display for FinalOutput {
 
         write!(
             f,
-            "Token usage: total={} input={}{} output={}{}",
+            "Token usage: total={} input={}{}{} output={}{}",
             format_with_separators(token_usage.blended_total()),
             format_with_separators(token_usage.non_cached_input()),
             if token_usage.cached_input() > 0 {
                 format!(
                     " (+ {} cached)",
                     format_with_separators(token_usage.cached_input())
+                )
+            } else {
+                String::new()
+            },
+            if token_usage.cache_write_input() > 0 {
+                format!(
+                    " (+ {} cache write)",
+                    format_with_separators(token_usage.cache_write_input())
                 )
             } else {
                 String::new()
@@ -5372,6 +5388,7 @@ mod tests {
         let last = Some(TokenUsage {
             input_tokens: 10,
             cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
             output_tokens: 0,
             reasoning_output_tokens: 0,
             total_tokens: 10,
@@ -5384,6 +5401,21 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_deserializes_without_cache_write_input_tokens() -> Result<()> {
+        let usage: TokenUsage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 10,
+            "cached_input_tokens": 3,
+            "output_tokens": 4,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 14
+        }))?;
+
+        assert_eq!(usage.cache_write_input_tokens, 0);
+        assert_eq!(usage.non_cached_input(), 7);
+        Ok(())
+    }
+
+    #[test]
     fn token_usage_info_new_or_append_preserves_context_window_when_not_provided() {
         let initial = Some(TokenUsageInfo {
             total_token_usage: TokenUsage::default(),
@@ -5393,6 +5425,7 @@ mod tests {
         let last = Some(TokenUsage {
             input_tokens: 10,
             cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
             output_tokens: 0,
             reasoning_output_tokens: 0,
             total_tokens: 10,

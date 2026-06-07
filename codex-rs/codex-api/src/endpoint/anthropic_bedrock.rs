@@ -1050,6 +1050,7 @@ impl From<AnthropicUsage> for TokenUsage {
         TokenUsage {
             input_tokens,
             cached_input_tokens: value.cache_read_input_tokens,
+            cache_write_input_tokens: value.cache_creation_input_tokens,
             output_tokens: value.output_tokens,
             reasoning_output_tokens: 0,
             total_tokens: input_tokens + value.output_tokens,
@@ -1468,6 +1469,7 @@ mod tests {
 
         assert_eq!(usage.input_tokens, 3050);
         assert_eq!(usage.cached_input_tokens, 1000);
+        assert_eq!(usage.cache_write_input_tokens, 2000);
         assert_eq!(usage.output_tokens, 25);
         assert_eq!(usage.total_tokens, 3075);
     }
