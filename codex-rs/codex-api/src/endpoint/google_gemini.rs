@@ -514,6 +514,17 @@ fn sanitize_gemini_schema(value: Value) -> Value {
             object.remove("$id");
             object.remove("title");
             object.remove("default");
+            if let Some(value) = object.remove("$defs") {
+                object.insert("defs".to_string(), value);
+            }
+            if let Some(mut value) = object.remove("$ref") {
+                if let Value::String(reference) = &mut value
+                    && let Some(name) = reference.strip_prefix("#/$defs/").map(str::to_owned)
+                {
+                    *reference = format!("#/defs/{name}");
+                }
+                object.insert("ref".to_string(), value);
+            }
             if let Some(value) = object.remove("any_of") {
                 object.insert("anyOf".to_string(), value);
             }
@@ -1143,12 +1154,18 @@ mod tests {
     fn sanitize_gemini_schema_removes_unsupported_json_schema_fields() {
         let schema = sanitize_gemini_schema(json!({
             "type": "object",
+            "$defs": {
+                "item": {
+                    "type": "string",
+                    "default": "unused"
+                }
+            },
             "additionalProperties": false,
             "required": ["items", "missing"],
             "properties": {
                 "items": {
                     "type": "array",
-                    "any_of": [{"type": "string"}],
+                    "any_of": [{"$ref": "#/$defs/item"}],
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -1163,8 +1180,15 @@ mod tests {
         assert!(schema.pointer("/additionalProperties").is_none());
         assert_eq!(schema.pointer("/required/0"), Some(&json!("items")));
         assert!(schema.pointer("/required/1").is_none());
+        assert!(schema.pointer("/$defs").is_none());
+        assert_eq!(schema.pointer("/defs/item/type"), Some(&json!("string")));
+        assert!(schema.pointer("/defs/item/default").is_none());
         assert!(schema.pointer("/properties/items/any_of").is_none());
-        assert!(schema.pointer("/properties/items/anyOf").is_some());
+        assert_eq!(
+            schema.pointer("/properties/items/anyOf/0/ref"),
+            Some(&json!("#/defs/item"))
+        );
+        assert!(schema.pointer("/properties/items/anyOf/0/$ref").is_none());
         assert!(
             schema
                 .pointer("/properties/items/items/additionalProperties")
