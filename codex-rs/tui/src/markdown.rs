@@ -24,7 +24,10 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::inline_visualization::InlineVisualizationContext;
+use crate::inline_visualization::rewrite_inline_visualizations;
 use crate::table_detect;
+use crate::terminal_hyperlinks::HyperlinkLine;
 
 /// Render markdown source to styled ratatui lines and append them to `lines`.
 ///
@@ -56,20 +59,79 @@ pub(crate) fn append_markdown_agent(
     width: Option<usize>,
     lines: &mut Vec<Line<'static>>,
 ) {
-    append_markdown_agent_with_cwd(markdown_source, width, /*cwd*/ None, lines);
+    let normalized = unwrap_markdown_fences(markdown_source);
+    let rendered = crate::markdown_render::render_markdown_text_with_width_and_cwd(
+        &normalized,
+        width,
+        /*cwd*/ None,
+    );
+    crate::render::line_utils::push_owned_lines(&rendered.lines, lines);
 }
 
-/// Render an agent message while resolving local file links relative to `cwd`.
-pub(crate) fn append_markdown_agent_with_cwd(
+pub(crate) fn render_markdown_agent_with_links_and_cwd(
     markdown_source: &str,
     width: Option<usize>,
     cwd: Option<&Path>,
-    lines: &mut Vec<Line<'static>>,
-) {
+) -> Vec<HyperlinkLine> {
+    render_markdown_agent_with_links_cwd_and_visualizations(
+        markdown_source,
+        width,
+        cwd,
+        /*inline_visualization_context*/ None,
+    )
+}
+
+pub(crate) fn render_markdown_agent_with_links_cwd_and_visualizations(
+    markdown_source: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
+    inline_visualization_context: Option<&InlineVisualizationContext>,
+) -> Vec<HyperlinkLine> {
+    let rewritten = rewrite_inline_visualizations(markdown_source, inline_visualization_context);
+    let normalized = unwrap_markdown_fences(&rewritten.markdown);
+    let is_hidden_link_destination =
+        |destination: &str| rewritten.trusted_file_links.contains_key(destination);
+    let mut lines =
+        crate::markdown_render::render_markdown_lines_with_width_cwd_and_hidden_link_destinations(
+            &normalized,
+            width,
+            cwd,
+            &is_hidden_link_destination,
+        );
+    for hyperlink in lines.iter_mut().flat_map(|line| &mut line.hyperlinks) {
+        if let Some(link) = rewritten.trusted_file_links.get(&hyperlink.destination) {
+            hyperlink.retarget_to_trusted_file(&link.destination);
+        }
+    }
+    lines
+}
+
+/// Render an agent message and collect the block metadata needed for incremental rendering.
+///
+/// Block offsets are mapped back to `markdown_source` after Markdown table fences are unwrapped.
+/// If a normalized boundary cannot be expressed as a raw-source suffix, it is discarded so the
+/// transformed block remains mutable.
+pub(crate) fn render_streaming_markdown_agent_with_links_and_cwd(
+    markdown_source: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
+) -> crate::markdown_render::StreamingMarkdownRender {
     let normalized = unwrap_markdown_fences(markdown_source);
-    let rendered =
-        crate::markdown_render::render_markdown_text_with_width_and_cwd(&normalized, width, cwd);
-    crate::render::line_utils::push_owned_lines(&rendered.lines, lines);
+    let mut rendered = crate::markdown_render::render_streaming_markdown_lines_with_width_and_cwd(
+        &normalized,
+        width,
+        cwd,
+    );
+    if normalized != markdown_source {
+        // Fence unwrapping removes opening/closing lines. A normalized tail that is still a raw
+        // suffix necessarily begins after those removed lines, so its boundary can safely be
+        // mapped back to the raw source; otherwise leave the transformed block mutable.
+        rendered.last_top_level_block_start = rendered
+            .last_top_level_block_start
+            .and_then(|boundary| markdown_source.strip_suffix(&normalized[boundary..]))
+            .map(str::len);
+    }
+    rendered
 }
 
 /// Strip `` ```md ``/`` ```markdown `` fences that contain tables, emitting their content as bare
@@ -397,8 +459,8 @@ mod tests {
         let mut out = Vec::new();
         append_markdown_agent(src, /*width*/ None, &mut out);
         let rendered = lines_to_strings(&out);
-        assert!(rendered.iter().any(|line| line.contains("┌")));
-        assert!(rendered.iter().any(|line| line.contains("│ 1   │ 2   │")));
+        assert!(rendered.iter().any(|line| line.contains('━')));
+        assert!(rendered.iter().any(|line| line.contains(" 1      2")));
     }
 
     #[test]
@@ -407,11 +469,11 @@ mod tests {
         let mut out = Vec::new();
         append_markdown_agent(src, /*width*/ None, &mut out);
         let rendered = lines_to_strings(&out);
-        assert!(rendered.iter().any(|line| line.contains("┌")));
+        assert!(rendered.iter().any(|line| line.contains('━')));
         assert!(
             rendered
                 .iter()
-                .any(|line| line.contains("│ Col A │ Col B │ Col C │"))
+                .any(|line| line.contains(" Col A    Col B    Col C"))
         );
         assert!(
             !rendered
@@ -426,8 +488,8 @@ mod tests {
         let mut out = Vec::new();
         append_markdown_agent(src, /*width*/ None, &mut out);
         let rendered = lines_to_strings(&out);
-        assert!(rendered.iter().any(|line| line.contains("┌")));
-        assert!(rendered.iter().any(|line| line.contains("│ A")));
+        assert!(rendered.iter().any(|line| line.contains('━')));
+        assert!(rendered.iter().any(|line| line.contains(" left    right")));
         assert!(!rendered.iter().any(|line| line.trim() == "A | B"));
     }
 
@@ -437,7 +499,7 @@ mod tests {
         let mut out = Vec::new();
         append_markdown_agent(src, /*width*/ None, &mut out);
         let rendered = lines_to_strings(&out);
-        assert!(rendered.iter().any(|line| line.contains("┌")));
+        assert!(rendered.iter().any(|line| line.contains('━')));
         assert!(!rendered.iter().any(|line| line.trim() == "| Only |"));
     }
 

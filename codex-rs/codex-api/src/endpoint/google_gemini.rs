@@ -4,7 +4,9 @@ use crate::common::ResponseStream;
 use crate::common::ResponsesApiRequest;
 use crate::endpoint::session::EndpointSession;
 use crate::error::ApiError;
+use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
+use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
@@ -45,16 +47,19 @@ pub(crate) async fn stream_request<T: HttpTransport>(
     );
 
     let body = gemini_request_body(&request);
+    let body = EncodedJsonBody::encode(&body)
+        .map_err(|error| ApiError::Stream(format!("failed to encode Gemini request: {error}")))?;
     let path = format!("models/{}:streamGenerateContent?alt=sse", request.model);
     let response = session
-        .stream_with(Method::POST, &path, headers, Some(body), |_| {})
+        .stream_encoded_json_with(Method::POST, &path, headers, Some(body), |_| {})
         .await?;
 
     Ok(response_stream_from_sse(response.bytes))
 }
 
 fn gemini_request_body(request: &ResponsesApiRequest) -> Value {
-    let uses_web_search = request.tools.iter().any(is_web_search_tool);
+    let tools = request.tools.as_deref().unwrap_or_default();
+    let uses_web_search = tools.iter().any(is_web_search_tool);
     let mut generation_config = Map::new();
     generation_config.insert("maxOutputTokens".to_string(), json!(MAX_OUTPUT_TOKENS));
     if let Some(thinking_config) =
@@ -67,7 +72,7 @@ fn gemini_request_body(request: &ResponsesApiRequest) -> Value {
             "parts": gemini_text_parts(&request.instructions),
         },
         "contents": gemini_contents(&request.input),
-        "tools": gemini_tools(&request.tools),
+        "tools": gemini_tools(tools),
         "toolConfig": {
             "includeServerSideToolInvocations": uses_web_search,
             "functionCallingConfig": {
@@ -89,7 +94,7 @@ fn gemini_text_parts(text: &str) -> Vec<Value> {
 fn gemini_thinking_config(model: &str, reasoning: Option<&Reasoning>) -> Option<Value> {
     let reasoning = reasoning?;
     let mut thinking_config = Map::new();
-    if let Some(thinking_level) = gemini_thinking_level(model, reasoning.effort) {
+    if let Some(thinking_level) = gemini_thinking_level(model, reasoning.effort.as_ref()) {
         thinking_config.insert(
             "thinkingLevel".to_string(),
             Value::String(thinking_level.to_string()),
@@ -108,15 +113,21 @@ fn gemini_thinking_config(model: &str, reasoning: Option<&Reasoning>) -> Option<
     }
 }
 
-fn gemini_thinking_level(model: &str, effort: Option<ReasoningEffort>) -> Option<&'static str> {
+fn gemini_thinking_level(model: &str, effort: Option<&ReasoningEffort>) -> Option<&'static str> {
     match effort {
         Some(ReasoningEffort::Minimal) if gemini_supports_minimal_thinking(model) => {
             Some("minimal")
         }
         Some(ReasoningEffort::Low) => Some("low"),
         Some(ReasoningEffort::Medium) => Some("medium"),
-        Some(ReasoningEffort::High | ReasoningEffort::XHigh) => Some("high"),
-        Some(ReasoningEffort::None | ReasoningEffort::Minimal) | None => None,
+        Some(
+            ReasoningEffort::High
+            | ReasoningEffort::XHigh
+            | ReasoningEffort::Max
+            | ReasoningEffort::Ultra,
+        ) => Some("high"),
+        Some(ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Custom(_))
+        | None => None,
     }
 }
 
@@ -192,7 +203,9 @@ fn gemini_contents(items: &[ResponseItem]) -> Vec<Value> {
                     signature_metadata.function_call_signatures.get(call_id),
                 ));
             }
-            ResponseItem::FunctionCallOutput { call_id, output } => {
+            ResponseItem::FunctionCallOutput {
+                call_id, output, ..
+            } => {
                 pending_function_response_parts.push(function_response_part(
                     call_id,
                     call_names.get(call_id).map(String::as_str),
@@ -203,6 +216,7 @@ fn gemini_contents(items: &[ResponseItem]) -> Vec<Value> {
                 call_id,
                 name,
                 output,
+                ..
             } => {
                 pending_function_response_parts.push(function_response_part(
                     call_id,
@@ -346,6 +360,7 @@ fn gemini_message_parts(
                     }));
                 }
             }
+            ContentItem::InputAudio { .. } => {}
         }
     }
     parts
@@ -709,6 +724,7 @@ async fn process_gemini_stream_response(
                 namespace: None,
                 arguments: function_call.args.to_string(),
                 call_id,
+                internal_chat_message_metadata_passthrough: None,
             };
             tx_event
                 .send(Ok(ResponseEvent::OutputItemDone(item)))
@@ -731,9 +747,12 @@ async fn send_gemini_web_search_item(
     tx_event
         .send(Ok(ResponseEvent::OutputItemDone(
             ResponseItem::WebSearchCall {
-                id: Some("gemini-google-search".to_string()),
+                id: Some(ResponseItemId::from_server(
+                    "gemini-google-search".to_string(),
+                )),
                 status: Some("completed".to_string()),
                 action: Some(WebSearchAction::Search { query, queries }),
+                internal_chat_message_metadata_passthrough: None,
             },
         )))
         .await
@@ -748,12 +767,16 @@ async fn send_gemini_streaming_output_text_delta(
     if !state.text_open {
         state.text_open = true;
         let item = ResponseItem::Message {
-            id: Some(format!("gemini-message-{}", state.text_block_index)),
+            id: Some(ResponseItemId::from_server(format!(
+                "gemini-message-{}",
+                state.text_block_index
+            ))),
             role: "assistant".to_string(),
             content: vec![ContentItem::OutputText {
                 text: String::new(),
             }],
             phase: None,
+            internal_chat_message_metadata_passthrough: None,
         };
         tx_event
             .send(Ok(ResponseEvent::OutputItemAdded(item)))
@@ -796,10 +819,14 @@ async fn flush_gemini_streaming_output_text(
             });
     }
     let item = ResponseItem::Message {
-        id: Some(format!("gemini-message-{}", state.text_block_index)),
+        id: Some(ResponseItemId::from_server(format!(
+            "gemini-message-{}",
+            state.text_block_index
+        ))),
         role: "assistant".to_string(),
         content: vec![ContentItem::OutputText { text }],
         phase: None,
+        internal_chat_message_metadata_passthrough: None,
     };
     state.text_open = false;
     state.text_block_index += 1;
@@ -811,20 +838,25 @@ async fn flush_gemini_streaming_output_text(
 
 fn gemini_reasoning_summary_item(text: String) -> ResponseItem {
     ResponseItem::Reasoning {
-        id: "gemini-reasoning-summary".to_string(),
+        id: Some(ResponseItemId::with_suffix(
+            "rs",
+            "gemini-reasoning-summary",
+        )),
         summary: vec![ReasoningItemReasoningSummary::SummaryText { text }],
         content: None,
         encrypted_content: None,
+        internal_chat_message_metadata_passthrough: None,
     }
 }
 
 fn gemini_signature_reasoning_item(metadata: GeminiSignatureMetadata) -> ResponseItem {
     let encrypted_content = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
     ResponseItem::Reasoning {
-        id: String::new(),
+        id: None,
         summary: Vec::<ReasoningItemReasoningSummary>::new(),
         content: None,
         encrypted_content: Some(format!("{SIGNATURE_METADATA_PREFIX}{encrypted_content}")),
+        internal_chat_message_metadata_passthrough: None,
     }
 }
 
@@ -1036,9 +1068,10 @@ mod tests {
                     text: "make a file".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::Reasoning {
-                id: String::new(),
+                id: None,
                 summary: Vec::new(),
                 content: None,
                 encrypted_content: Some(format!(
@@ -1049,6 +1082,7 @@ mod tests {
                     )]))
                     .unwrap()
                 )),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -1056,10 +1090,13 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"echo hello"}"#.to_string(),
                 call_id: "call_1".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCallOutput {
                 call_id: "call_1".to_string(),
                 output: FunctionCallOutputPayload::from_text("ok".to_string()),
+                id: None,
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1158,12 +1195,15 @@ mod tests {
             model: "gemini-3.1-pro-preview-customtools".to_string(),
             instructions: String::new(),
             input: Vec::new(),
-            tools: vec![json!({"type": "web_search", "external_web_access": true})],
+            tools: Some(vec![
+                json!({"type": "web_search", "external_web_access": true}),
+            ]),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
             store: false,
             stream: true,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1186,15 +1226,17 @@ mod tests {
             model: "gemini-3.1-pro-preview-customtools".to_string(),
             instructions: String::new(),
             input: Vec::new(),
-            tools: Vec::new(),
+            tools: Some(Vec::new()),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: Some(Reasoning {
                 effort: Some(ReasoningEffort::Medium),
                 summary: Some(ReasoningSummary::Concise),
+                context: None,
             }),
             store: false,
             stream: true,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1220,15 +1262,17 @@ mod tests {
             model: "gemini-3.1-pro-preview-customtools".to_string(),
             instructions: String::new(),
             input: Vec::new(),
-            tools: Vec::new(),
+            tools: Some(Vec::new()),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: Some(Reasoning {
                 effort: Some(ReasoningEffort::Minimal),
                 summary: None,
+                context: None,
             }),
             store: false,
             stream: true,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1247,15 +1291,17 @@ mod tests {
             model: "gemini-3.5-flash".to_string(),
             instructions: String::new(),
             input: Vec::new(),
-            tools: Vec::new(),
+            tools: Some(Vec::new()),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: Some(Reasoning {
                 effort: Some(ReasoningEffort::Minimal),
                 summary: None,
+                context: None,
             }),
             store: false,
             stream: true,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1517,6 +1563,7 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"pwd"}"#.to_string(),
                 call_id: "call_1".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1553,7 +1600,12 @@ mod tests {
         .unwrap();
 
         match rx.recv().await.unwrap().unwrap() {
-            ResponseEvent::OutputItemDone(ResponseItem::WebSearchCall { id, status, action }) => {
+            ResponseEvent::OutputItemDone(ResponseItem::WebSearchCall {
+                id,
+                status,
+                action,
+                ..
+            }) => {
                 assert_eq!(id.as_deref(), Some("gemini-google-search"));
                 assert_eq!(status.as_deref(), Some("completed"));
                 assert_eq!(

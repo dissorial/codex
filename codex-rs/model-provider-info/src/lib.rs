@@ -8,7 +8,7 @@
 use codex_api::Provider as ApiProvider;
 use codex_api::RetryConfig as ApiRetryConfig;
 use codex_api::is_azure_responses_provider;
-use codex_app_server_protocol::AuthMode;
+use codex_protocol::auth::AuthMode;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::EnvVarError;
@@ -33,19 +33,22 @@ const MAX_STREAM_MAX_RETRIES: u64 = 100;
 const MAX_REQUEST_MAX_RETRIES: u64 = 100;
 
 const OPENAI_PROVIDER_NAME: &str = "OpenAI";
+const OPENAI_ACTOR_AUTHORIZATION_HEADER: &str = "x-openai-actor-authorization";
 pub const OPENAI_PROVIDER_ID: &str = "openai";
 pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
+pub const AMAZON_BEDROCK_GPT_5_5_MODEL_ID: &str = "openai.gpt-5.5";
 pub const AMAZON_BEDROCK_GPT_5_4_MODEL_ID: &str = "openai.gpt-5.4";
+pub const AMAZON_BEDROCK_GPT_5_6_SOL_MODEL_ID: &str = "openai.gpt-5.6-sol";
+pub const AMAZON_BEDROCK_GPT_5_6_TERRA_MODEL_ID: &str = "openai.gpt-5.6-terra";
+pub const AMAZON_BEDROCK_GPT_5_6_LUNA_MODEL_ID: &str = "openai.gpt-5.6-luna";
 pub const AMAZON_BEDROCK_DEFAULT_BASE_URL: &str =
     "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_HEADER: &str = "x-amzn-mantle-client-agent";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_VALUE: &str = "codex";
 const AMAZON_BEDROCK_CLAUDE_PROVIDER_NAME: &str = "Amazon Bedrock Claude";
 pub const AMAZON_BEDROCK_CLAUDE_PROVIDER_ID: &str = "amazon-bedrock-claude";
-pub const AMAZON_BEDROCK_CLAUDE_DEFAULT_BASE_URL: &str =
-    "https://bedrock-runtime.us-east-1.amazonaws.com";
 const GOOGLE_GEMINI_PROVIDER_NAME: &str = "Google Gemini";
 pub const GOOGLE_GEMINI_PROVIDER_ID: &str = "google-gemini";
 pub const GOOGLE_GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -143,7 +146,7 @@ pub struct ModelProviderInfo {
 }
 
 /// AWS SigV4 auth configuration for a model provider.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ModelProviderAwsAuthInfo {
     /// AWS profile name to use. When unset, the AWS SDK default chain decides.
@@ -249,7 +252,13 @@ impl ModelProviderInfo {
     pub fn to_api_provider(&self, auth_mode: Option<AuthMode>) -> CodexResult<ApiProvider> {
         let default_base_url = if matches!(
             auth_mode,
-            Some(AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens | AuthMode::AgentIdentity)
+            Some(
+                AuthMode::Chatgpt
+                    | AuthMode::ChatgptAuthTokens
+                    | AuthMode::Headers
+                    | AuthMode::AgentIdentity
+                    | AuthMode::PersonalAccessToken
+            )
         ) {
             CHATGPT_CODEX_BASE_URL
         } else {
@@ -370,7 +379,10 @@ impl ModelProviderInfo {
     ) -> ModelProviderInfo {
         ModelProviderInfo {
             name: AMAZON_BEDROCK_PROVIDER_NAME.into(),
-            base_url: Some(AMAZON_BEDROCK_DEFAULT_BASE_URL.into()),
+            // The runtime provider derives the regional Mantle endpoint when
+            // this is unset. A configured value is therefore unambiguously an
+            // endpoint override.
+            base_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -403,7 +415,9 @@ impl ModelProviderInfo {
     ) -> ModelProviderInfo {
         ModelProviderInfo {
             name: AMAZON_BEDROCK_CLAUDE_PROVIDER_NAME.into(),
-            base_url: Some(AMAZON_BEDROCK_CLAUDE_DEFAULT_BASE_URL.into()),
+            // The runtime provider derives the regional endpoint from the
+            // configured AWS credentials.
+            base_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -456,6 +470,16 @@ impl ModelProviderInfo {
 
     pub fn is_openai(&self) -> bool {
         self.name == OPENAI_PROVIDER_NAME
+    }
+
+    pub fn uses_openai_actor_authorization(&self) -> bool {
+        !self.requires_openai_auth
+            && self.http_headers.as_ref().is_some_and(|headers| {
+                headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case(OPENAI_ACTOR_AUTHORIZATION_HEADER)
+                        && !value.trim().is_empty()
+                })
+            })
     }
 
     pub fn is_amazon_bedrock(&self) -> bool {
@@ -526,41 +550,50 @@ pub fn built_in_model_providers(
 ///
 /// Configured providers extend the built-in set. Built-in providers are not
 /// generally overridable, but the built-in Amazon Bedrock provider allows the
-/// user to set AWS credentials and routing fields.
+/// user to customize its endpoint, authentication, headers, and AWS settings.
 pub fn merge_configured_model_providers(
     mut model_providers: HashMap<String, ModelProviderInfo>,
     configured_model_providers: HashMap<String, ModelProviderInfo>,
 ) -> Result<HashMap<String, ModelProviderInfo>, String> {
     for (key, mut provider) in configured_model_providers {
-        if key == AMAZON_BEDROCK_PROVIDER_ID || key == AMAZON_BEDROCK_CLAUDE_PROVIDER_ID {
+        if key == AMAZON_BEDROCK_PROVIDER_ID {
+            let base_url_override = provider.base_url.take();
+            let auth_override = provider.auth.take();
+            let aws_override = provider.aws.take();
+            let http_headers_override = provider.http_headers.take();
+            if provider != ModelProviderInfo::default() {
+                return Err(format!(
+                    "model_providers.{AMAZON_BEDROCK_PROVIDER_ID} only supports changing \
+`base_url`, `auth`, `http_headers`, and `aws`; other non-default provider fields are not supported"
+                ));
+            }
+
+            if let Some(built_in_provider) = model_providers.get_mut(AMAZON_BEDROCK_PROVIDER_ID) {
+                built_in_provider.base_url = base_url_override;
+                built_in_provider.auth = auth_override;
+                if let Some(aws_override) = aws_override {
+                    built_in_provider.aws = Some(aws_override);
+                }
+                if let Some(http_headers_override) = http_headers_override {
+                    built_in_provider
+                        .http_headers
+                        .get_or_insert_default()
+                        .extend(http_headers_override);
+                }
+            }
+        } else if key == AMAZON_BEDROCK_CLAUDE_PROVIDER_ID {
             let aws_override = provider.aws.take();
             if provider != ModelProviderInfo::default() {
                 return Err(format!(
-                    "model_providers.{key} only supports changing `aws.profile`, \
-`aws.region`, `aws.access_key_id`, `aws.secret_access_key`, and \
-`aws.session_token`; other non-default provider fields are not supported"
+                    "model_providers.{AMAZON_BEDROCK_CLAUDE_PROVIDER_ID} only supports changing `aws`; other non-default provider fields are not supported"
                 ));
             }
 
             if let Some(aws_override) = aws_override
-                && let Some(built_in_provider) = model_providers.get_mut(&key)
-                && let Some(built_in_aws) = built_in_provider.aws.as_mut()
+                && let Some(built_in_provider) =
+                    model_providers.get_mut(AMAZON_BEDROCK_CLAUDE_PROVIDER_ID)
             {
-                if let Some(profile) = aws_override.profile {
-                    built_in_aws.profile = Some(profile);
-                }
-                if let Some(region) = aws_override.region {
-                    built_in_aws.region = Some(region);
-                }
-                if let Some(access_key_id) = aws_override.access_key_id {
-                    built_in_aws.access_key_id = Some(access_key_id);
-                }
-                if let Some(secret_access_key) = aws_override.secret_access_key {
-                    built_in_aws.secret_access_key = Some(secret_access_key);
-                }
-                if let Some(session_token) = aws_override.session_token {
-                    built_in_aws.session_token = Some(session_token);
-                }
+                built_in_provider.aws = Some(aws_override);
             }
         } else {
             model_providers.entry(key).or_insert(provider);

@@ -5,7 +5,9 @@ use crate::endpoint::session::EndpointSession;
 use crate::error::ApiError;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
+use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
@@ -45,9 +47,11 @@ pub(crate) async fn stream_request<T: HttpTransport>(
     );
 
     let body = anthropic_request_body(&request);
+    let body = EncodedJsonBody::encode(&body)
+        .map_err(|error| ApiError::Stream(format!("failed to encode Bedrock request: {error}")))?;
     let path = format!("model/{}/invoke-with-response-stream", request.model);
     let response = session
-        .stream_with(Method::POST, &path, headers, Some(body), |_| {})
+        .stream_encoded_json_with(Method::POST, &path, headers, Some(body), |_| {})
         .await?;
 
     Ok(response_stream_from_eventstream(
@@ -57,11 +61,12 @@ pub(crate) async fn stream_request<T: HttpTransport>(
 }
 
 fn anthropic_request_body(request: &ResponsesApiRequest) -> Value {
+    let tools = request.tools.as_deref().unwrap_or_default();
     let mut body = json!({
         "anthropic_version": ANTHROPIC_VERSION,
         "max_tokens": MAX_OUTPUT_TOKENS,
         "messages": anthropic_messages(&request.input),
-        "tools": anthropic_tools(&request.tools),
+        "tools": anthropic_tools(tools),
         "tool_choice": {"type": "auto"},
     });
     if let Some(system) = anthropic_system(&request.instructions) {
@@ -102,11 +107,14 @@ fn anthropic_thinking(request: &ResponsesApiRequest) -> Option<Value> {
 }
 
 fn anthropic_effort(request: &ResponsesApiRequest) -> Option<&'static str> {
-    match request.reasoning.as_ref()?.effort? {
+    match request.reasoning.as_ref()?.effort.as_ref()? {
         ReasoningEffort::Low => Some("low"),
         ReasoningEffort::Medium => Some("medium"),
-        ReasoningEffort::High => Some("high"),
-        ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::XHigh => None,
+        ReasoningEffort::High
+        | ReasoningEffort::XHigh
+        | ReasoningEffort::Max
+        | ReasoningEffort::Ultra => Some("high"),
+        ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Custom(_) => None,
     }
 }
 
@@ -154,7 +162,9 @@ fn anthropic_messages(items: &[ResponseItem]) -> Vec<Value> {
                     json!({"type": "tool_use", "id": call_id, "name": name, "input": input}),
                 );
             }
-            ResponseItem::FunctionCallOutput { call_id, output } => {
+            ResponseItem::FunctionCallOutput {
+                call_id, output, ..
+            } => {
                 builder.push_tool_result(call_id, tool_result_block(call_id, output));
             }
             ResponseItem::CustomToolCall {
@@ -378,6 +388,7 @@ fn anthropic_content(content: &[ContentItem]) -> Vec<Value> {
                     }));
                 }
             }
+            ContentItem::InputAudio { .. } => {}
         }
     }
     if blocks.is_empty() {
@@ -734,9 +745,10 @@ async fn process_anthropic_stream_event(
                         namespace: None,
                         arguments: arguments.to_string(),
                         call_id: block.id,
+                        internal_chat_message_metadata_passthrough: None,
                     },
                     AnthropicToolBlockKind::WebSearch => ResponseItem::WebSearchCall {
-                        id: Some(block.id),
+                        id: Some(ResponseItemId::from_server(block.id)),
                         status: Some("completed".to_string()),
                         action: Some(WebSearchAction::Search {
                             query: arguments
@@ -745,6 +757,7 @@ async fn process_anthropic_stream_event(
                                 .map(ToString::to_string),
                             queries: None,
                         }),
+                        internal_chat_message_metadata_passthrough: None,
                     },
                 };
                 tx_event
@@ -826,10 +839,11 @@ fn anthropic_reasoning_item(block: AnthropicThinkingBlock) -> ResponseItem {
         .ok()
         .map(|metadata| format!("{ANTHROPIC_THINKING_METADATA_PREFIX}{metadata}"));
     ResponseItem::Reasoning {
-        id: "bedrock-claude-thinking".to_string(),
+        id: Some(ResponseItemId::with_suffix("rs", "bedrock-claude-thinking")),
         summary,
         content: None,
         encrypted_content,
+        internal_chat_message_metadata_passthrough: None,
     }
 }
 
@@ -841,12 +855,16 @@ async fn send_streaming_output_text_delta(
     if !state.text_open {
         state.text_open = true;
         let item = ResponseItem::Message {
-            id: Some(format!("bedrock-claude-message-{}", state.text_block_index)),
+            id: Some(ResponseItemId::from_server(format!(
+                "bedrock-claude-message-{}",
+                state.text_block_index
+            ))),
             role: "assistant".to_string(),
             content: vec![ContentItem::OutputText {
                 text: String::new(),
             }],
             phase: None,
+            internal_chat_message_metadata_passthrough: None,
         };
         tx_event
             .send(Ok(ResponseEvent::OutputItemAdded(item)))
@@ -868,12 +886,16 @@ async fn flush_streaming_output_text(
         return Ok(());
     }
     let item = ResponseItem::Message {
-        id: Some(format!("bedrock-claude-message-{}", state.text_block_index)),
+        id: Some(ResponseItemId::from_server(format!(
+            "bedrock-claude-message-{}",
+            state.text_block_index
+        ))),
         role: "assistant".to_string(),
         content: vec![ContentItem::OutputText {
             text: std::mem::take(&mut state.output_text),
         }],
         phase: None,
+        internal_chat_message_metadata_passthrough: None,
     };
     state.text_open = false;
     state.text_block_index += 1;
@@ -894,8 +916,13 @@ fn take_eventstream_messages(buffer: &mut Vec<u8>) -> Result<Vec<AwsEventStreamM
         if buffer.len() < 12 {
             return Ok(messages);
         }
-        let total_len = u32::from_be_bytes(buffer[0..4].try_into().unwrap()) as usize;
-        let headers_len = u32::from_be_bytes(buffer[4..8].try_into().unwrap()) as usize;
+        let total_len =
+            u32::from_be_bytes(buffer[0..4].try_into().map_err(|_| {
+                ApiError::Stream("truncated AWS event stream frame length".to_string())
+            })?) as usize;
+        let headers_len = u32::from_be_bytes(buffer[4..8].try_into().map_err(|_| {
+            ApiError::Stream("truncated AWS event stream headers length".to_string())
+        })?) as usize;
         if total_len < 16 || headers_len > total_len.saturating_sub(16) {
             return Err(ApiError::Stream(
                 "invalid AWS event stream frame length".to_string(),
@@ -945,17 +972,15 @@ fn parse_eventstream_headers(bytes: &[u8]) -> Result<HashMap<String, String>, Ap
             5 | 8 => offset += 8,
             6 | 7 => {
                 let len_end = offset + 2;
-                let len = u16::from_be_bytes(
-                    bytes
-                        .get(offset..len_end)
-                        .ok_or_else(|| {
-                            ApiError::Stream(
-                                "truncated AWS event stream header value length".to_string(),
-                            )
-                        })?
-                        .try_into()
-                        .unwrap(),
-                ) as usize;
+                let len_bytes: [u8; 2] = bytes
+                    .get(offset..len_end)
+                    .and_then(|value| value.try_into().ok())
+                    .ok_or_else(|| {
+                        ApiError::Stream(
+                            "truncated AWS event stream header value length".to_string(),
+                        )
+                    })?;
+                let len = u16::from_be_bytes(len_bytes) as usize;
                 offset = len_end;
                 let value_end = offset + len;
                 if value_type == 7 {
@@ -1076,13 +1101,15 @@ mod tests {
                     text: "hello".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             }],
-            tools,
+            tools: Some(tools),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
             store: false,
             stream: false,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1146,6 +1173,7 @@ mod tests {
                         text: "large stable prompt".to_string(),
                     }],
                     phase: None,
+                    internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Message {
                     id: None,
@@ -1154,6 +1182,7 @@ mod tests {
                         text: "previous answer".to_string(),
                     }],
                     phase: None,
+                    internal_chat_message_metadata_passthrough: None,
                 },
                 ResponseItem::Message {
                     id: None,
@@ -1162,14 +1191,16 @@ mod tests {
                         text: "follow up".to_string(),
                     }],
                     phase: None,
+                    internal_chat_message_metadata_passthrough: None,
                 },
             ],
-            tools: Vec::new(),
+            tools: Some(Vec::new()),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: None,
             store: false,
             stream: false,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1222,6 +1253,7 @@ mod tests {
                     text: "make a file".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::Message {
                 id: None,
@@ -1230,6 +1262,7 @@ mod tests {
                     text: "I'll do that.".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -1237,10 +1270,13 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"mkdir -p smoke-project"}"#.to_string(),
                 call_id: "toolu_test".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCallOutput {
                 call_id: "toolu_test".to_string(),
                 output: FunctionCallOutputPayload::from_text("ok".to_string()),
+                id: None,
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1263,6 +1299,7 @@ mod tests {
                     text: "make a file".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -1270,6 +1307,7 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"mkdir -p smoke-project"}"#.to_string(),
                 call_id: "toolu_deferred".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::Message {
                 id: None,
@@ -1278,10 +1316,13 @@ mod tests {
                     text: "background context that arrived before the output".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCallOutput {
                 call_id: "toolu_deferred".to_string(),
                 output: FunctionCallOutputPayload::from_text("ok".to_string()),
+                id: None,
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1304,6 +1345,7 @@ mod tests {
                     text: "run something".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -1311,6 +1353,7 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"sleep 10"}"#.to_string(),
                 call_id: "toolu_interrupted".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1336,6 +1379,7 @@ mod tests {
                     text: "run two things".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -1343,6 +1387,7 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"echo one"}"#.to_string(),
                 call_id: "toolu_one".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -1350,14 +1395,19 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"echo two"}"#.to_string(),
                 call_id: "toolu_two".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCallOutput {
                 call_id: "toolu_two".to_string(),
                 output: FunctionCallOutputPayload::from_text("two".to_string()),
+                id: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCallOutput {
                 call_id: "toolu_one".to_string(),
                 output: FunctionCallOutputPayload::from_text("one".to_string()),
+                id: None,
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1385,6 +1435,7 @@ mod tests {
                     text: "make a plan".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             },
             reasoning_item,
             ResponseItem::FunctionCall {
@@ -1393,10 +1444,13 @@ mod tests {
                 namespace: None,
                 arguments: r#"{"cmd":"pwd"}"#.to_string(),
                 call_id: "toolu_thinking".to_string(),
+                internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::FunctionCallOutput {
                 call_id: "toolu_thinking".to_string(),
                 output: FunctionCallOutputPayload::from_text("ok".to_string()),
+                id: None,
+                internal_chat_message_metadata_passthrough: None,
             },
         ]);
 
@@ -1421,16 +1475,19 @@ mod tests {
                     text: "think".to_string(),
                 }],
                 phase: None,
+                internal_chat_message_metadata_passthrough: None,
             }],
-            tools: Vec::new(),
+            tools: Some(Vec::new()),
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: Some(crate::common::Reasoning {
                 effort: Some(ReasoningEffort::High),
                 summary: None,
+                context: None,
             }),
             store: false,
             stream: false,
+            stream_options: None,
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: None,
@@ -1776,7 +1833,12 @@ mod tests {
         .unwrap();
 
         match rx.recv().await.unwrap().unwrap() {
-            ResponseEvent::OutputItemDone(ResponseItem::WebSearchCall { id, status, action }) => {
+            ResponseEvent::OutputItemDone(ResponseItem::WebSearchCall {
+                id,
+                status,
+                action,
+                ..
+            }) => {
                 assert_eq!(id.as_deref(), Some("srvtoolu_1"));
                 assert_eq!(status.as_deref(), Some("completed"));
                 assert_eq!(

@@ -58,7 +58,7 @@ fn with_border_internal(
         let span_count = line.spans.len();
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(span_count + 4);
         spans.push(Span::from("│ ").dim());
-        spans.extend(line.into_iter());
+        spans.extend(line);
         if used_width < content_width {
             spans.push(Span::from(" ".repeat(content_width - used_width)).dim());
         }
@@ -69,13 +69,6 @@ fn with_border_internal(
     out.push(vec![format!("╰{}╯", "─".repeat(border_inner_width)).dim()].into());
 
     out
-}
-
-/// Return the emoji followed by a hair space (U+200A).
-/// Using only the hair space avoids excessive padding after the emoji while
-/// still providing a small visual gap across terminals.
-pub(crate) fn padded_emoji(emoji: &str) -> String {
-    format!("{emoji}\u{200A}")
 }
 
 #[derive(Debug)]
@@ -149,7 +142,7 @@ pub(crate) fn new_session_info(
     // Header box rendered as history (so it appears at the very top)
     let header = SessionHeaderHistoryCell::new(
         session.model.clone(),
-        session.reasoning_effort,
+        session.reasoning_effort.clone(),
         show_fast_status,
         config.cwd.to_path_buf(),
         CODEX_CLI_VERSION,
@@ -317,15 +310,10 @@ impl SessionHeaderHistoryCell {
         formatted
     }
 
-    fn reasoning_label(&self) -> Option<&'static str> {
-        self.reasoning_effort.map(|effort| match effort {
-            ReasoningEffortConfig::Minimal => "minimal",
-            ReasoningEffortConfig::Low => "low",
-            ReasoningEffortConfig::Medium => "medium",
-            ReasoningEffortConfig::High => "high",
-            ReasoningEffortConfig::XHigh => "xhigh",
-            ReasoningEffortConfig::None => "none",
-        })
+    fn reasoning_label(&self) -> Option<&str> {
+        self.reasoning_effort
+            .as_ref()
+            .map(ReasoningEffortConfig::as_str)
     }
 }
 
@@ -368,7 +356,7 @@ impl HistoryCell for SessionHeaderHistoryCell {
             ];
             if let Some(reasoning) = reasoning_label {
                 spans.push(Span::from(" "));
-                spans.push(Span::from(reasoning));
+                spans.push(Span::from(reasoning.to_owned()));
             }
             if self.show_fast_status {
                 spans.push("   ".into());
